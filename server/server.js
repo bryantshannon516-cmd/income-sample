@@ -3,6 +3,7 @@ require("dotenv").config();
 const fs = require("fs/promises");
 const express = require("express");
 const bodyParser = require("body-parser");
+const cors = require("cors");
 const { Configuration, PlaidEnvironments, PlaidApi } = require("plaid");
 const { v4: uuidv4 } = require("uuid");
 
@@ -20,8 +21,26 @@ let webhookUrl =
   process.env.WEBHOOK_URL || "https://www.example.com/server/receive_webhook";
 
 const app = express();
+
+// ─── CORS (allow the Vite dev server) ────────────────────────────────────────
+app.use(
+  cors({
+    origin: [
+      "http://localhost:3000",
+      "http://localhost:5173",
+      "http://127.0.0.1:5173",
+    ],
+    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
+
 app.use(bodyParser.urlencoded({ extended: false }));
 app.use(bodyParser.json());
+
+// ─── PayPal routes ────────────────────────────────────────────────────────────
+const paypalRouter = require("./routes/paypal");
+app.use("/api/paypal", paypalRouter);
 
 const server = app.listen(APP_PORT, function () {
   console.log(`Server is up and running at http://localhost:${APP_PORT}/`);
@@ -41,19 +60,11 @@ const plaidConfig = new Configuration({
 
 const plaidClient = new PlaidApi(plaidConfig);
 
-// Instead of using a database to store our user token, we're writing it
-// to a flat file. Convenient for demo purposes, a terrible idea for a production
-// app.
+// ─── User record helpers ──────────────────────────────────────────────────────
 
-/**
- * Retrieve our user record from our  our flat file
- * @returns {Object} userDataObject
- */
 const getUserRecord = async function () {
   try {
-    const userData = await fs.readFile(USER_DATA_FILE, {
-      encoding: "utf8",
-    });
+    const userData = await fs.readFile(USER_DATA_FILE, { encoding: "utf8" });
     const userDataObj = await JSON.parse(userData);
     console.log(`Retrieved userData ${userData}`);
     return userDataObj;
@@ -62,15 +73,11 @@ const getUserRecord = async function () {
       console.log("No user object found. We'll make one from scratch.");
       return null;
     }
-    // Might happen first time, if file doesn't exist
     console.log("Got an error", error);
     return null;
   }
 };
 
-/**
- * This loads our user record into memory when we first start up
- */
 let userRecord;
 (async () => {
   userRecord = await getUserRecord();
@@ -82,16 +89,9 @@ let userRecord;
     userRecord[FIELD_USER_ID] = null;
     userRecord[FIELD_PLAID_WEBHOOK_USER_ID] = null;
   }
-  // Let's make sure we have a user token created at startup
   await fetchOrCreateUserToken();
 })();
 
-/**
- * Updates the user record in memory and writes it to a file. In a real
- * application, you'd be writing to a database.
- * @param {string} key
- * @param {string | number} val
- */
 const updateUserRecord = async function (key, val) {
   userRecord[key] = val;
   try {
@@ -106,26 +106,18 @@ const updateUserRecord = async function (key, val) {
   }
 };
 
-/**
- * Returns the userID associated with this user, or lazily instantiates one.
- * In a real application, this would most likely be your signed-in user's ID.
- * @returns {string} randomUserId
- */
 const getLazyUserID = async function () {
   if (userRecord.userId != null && userRecord.userId !== "") {
     return userRecord.userId;
   } else {
-    // Let's lazily instantiate it!
     const randomUserId = "user_" + uuidv4();
     await updateUserRecord(FIELD_USER_ID, randomUserId);
     return randomUserId;
   }
 };
 
-/**
- * Checks whether or not a user has granted access to liability info and income
- * info based on what's been recorded in our userRecord
- */
+// ─── Plaid endpoints ──────────────────────────────────────────────────────────
+
 app.get("/appServer/get_user_info", async (req, res, next) => {
   try {
     const income_status =
@@ -134,10 +126,7 @@ app.get("/appServer/get_user_info", async (req, res, next) => {
     const liability_status =
       userRecord[FIELD_ACCESS_TOKEN] != null &&
       userRecord[FIELD_ACCESS_TOKEN] !== "";
-    res.json({
-      liability_status: liability_status,
-      income_status: income_status,
-    });
+    res.json({ liability_status, income_status });
   } catch (error) {
     next(error);
   }
@@ -151,10 +140,6 @@ const basicLinkTokenObject = {
   country_codes: ["US"],
 };
 
-/**
- * Generates a link token to be used by the client. Depending on the req.body,
- * this will either be a link token used for income, or one used for liabilities
- */
 app.post("/appServer/generate_link_token", async (req, res, next) => {
   try {
     let response;
@@ -195,10 +180,6 @@ app.post("/appServer/generate_link_token", async (req, res, next) => {
   }
 });
 
-/**
- * Swap the public token for an access token, so we can access liability info
- * in the future
- */
 app.post("/appServer/swap_public_token", async (req, res, next) => {
   try {
     const response = await plaidClient.itemPublicTokenExchange({
@@ -212,9 +193,6 @@ app.post("/appServer/swap_public_token", async (req, res, next) => {
   }
 });
 
-/**
- * Just note that we've successfully connected to at least one source of income.
- */
 app.post("/appServer/income_was_successful", async (req, res, next) => {
   try {
     await updateUserRecord(FIELD_INCOME_CONNECTED, true);
@@ -224,9 +202,6 @@ app.post("/appServer/income_was_successful", async (req, res, next) => {
   }
 });
 
-/**
- * Grabs liability info for the user and return it as a big ol' JSON object
- */
 app.get("/appServer/fetch_liabilities", async (req, res, next) => {
   try {
     const response = await plaidClient.liabilitiesGet({
@@ -238,21 +213,10 @@ app.get("/appServer/fetch_liabilities", async (req, res, next) => {
   }
 });
 
-/**
- * Returns the user token if one exists, or calls the /user/create endpoint
- * to generate a user token and then return it.
- *
- * In this application, we call this on demand. If you wanted to create this
- * user token as soon as a user signs up for an account, that would be a
- * perfectly reasonable solution, as well.
- *
- * @returns {string} userToken The user token
- */
 const fetchOrCreateUserToken = async () => {
   const userToken = userRecord[FIELD_USER_TOKEN];
 
   if (userToken == null || userToken === "") {
-    // We're gonna need to generate one!
     const userId = await getLazyUserID();
     console.log(`Got a user ID of ${userId}`);
     const response = await plaidClient.userCreate({
@@ -260,12 +224,7 @@ const fetchOrCreateUserToken = async () => {
     });
     console.log(`New user token is  ${JSON.stringify(response.data)}`);
     const newUserToken = response.data.user_token;
-    // We'll save this because this can only be done once per user
     await updateUserRecord(FIELD_USER_TOKEN, newUserToken);
-    // This other user_id that gets returned is used by Plaid's webhooks to
-    // identify a specific user. In a real application, you would use this to
-    // know when it's safe to fetch income for a user who uploaded documents
-    // to Plaid for processing.
     const userWebhookId = response.data.user_id;
     await updateUserRecord(FIELD_PLAID_WEBHOOK_USER_ID, userWebhookId);
     return newUserToken;
@@ -274,11 +233,6 @@ const fetchOrCreateUserToken = async () => {
   }
 };
 
-/**
- * Simulates what Income precheck might look like if you were to run it with
- * an employer that has a "HIGH" confidence level. This call only works
- * in the sandbox environment.
- */
 app.post("/appServer/simulate_precheck", async (req, res, next) => {
   try {
     if (process.env.PLAID_ENV !== "sandbox") {
@@ -293,9 +247,7 @@ app.post("/appServer/simulate_precheck", async (req, res, next) => {
 
     const response = await plaidClient.creditPayrollIncomePrecheck({
       user_token: userRecord[FIELD_USER_TOKEN],
-      employer: {
-        name: employerName,
-      },
+      employer: { name: employerName },
     });
     res.json(response.data);
   } catch (error) {
@@ -303,10 +255,6 @@ app.post("/appServer/simulate_precheck", async (req, res, next) => {
   }
 });
 
-/**
- * Return payroll income for the user, either downloaded from their payroll
- * provider, or scanned in from documents
- */
 app.get("/appServer/get_payroll_income", async (req, res, next) => {
   try {
     const response = await plaidClient.creditPayrollIncomeGet({
@@ -318,16 +266,11 @@ app.get("/appServer/get_payroll_income", async (req, res, next) => {
   }
 });
 
-/**
- * Return income for the user, as inferred from their bank transactions.
- */
 app.get("/appServer/get_bank_income", async (req, res, next) => {
   try {
     const response = await plaidClient.creditBankIncomeGet({
       user_token: userRecord[FIELD_USER_TOKEN],
-      options: {
-        count: 3,
-      },
+      options: { count: 3 },
     });
     res.json(response.data);
   } catch (error) {
@@ -335,18 +278,9 @@ app.get("/appServer/get_bank_income", async (req, res, next) => {
   }
 });
 
-/**
- * A method for updating our item's webhook URL. For the purpose of Income,
- * what's really important is that we're updating the variable in memory that
- * we use to generate a Link Token. But it's good form to also update
- * any webhooks stored with any access tokens we're actively using, because
- * those items will still be pointing to the old (and probably invalid) webhook
- * location.
- */
 app.post("/server/update_webhook", async (req, res, next) => {
   try {
     console.log(`Update our webhook with ${JSON.stringify(req.body)}`);
-    // Update the one we have in memory
     webhookUrl = req.body.newUrl;
     const access_token = userRecord[FIELD_ACCESS_TOKEN];
     const updateResponse = await plaidClient.itemWebhookUpdate({
@@ -358,6 +292,8 @@ app.post("/server/update_webhook", async (req, res, next) => {
     next(error);
   }
 });
+
+// ─── Error handler ────────────────────────────────────────────────────────────
 
 const errorHandler = function (err, req, res, next) {
   console.error(`Your error: ${JSON.stringify(err)}`);
@@ -373,16 +309,9 @@ const errorHandler = function (err, req, res, next) {
 };
 app.use(errorHandler);
 
-/**
- * For development purposes, we're running a second server on port 8001 that's
- * used to receive webhooks. This is so we can easily expose this endpoint to
- * the external world using ngrok without exposing the rest of our application.
- * See this tutorial for more details on using ngrok and webhooks:
- * https://www.youtube.com/watch?v=0E0KEAVeDyc
- */
+// ─── Webhook receiver (port 8001) ─────────────────────────────────────────────
 
 const WEBHOOK_PORT = process.env.WEBHOOK_PORT || 8001;
-
 const webhookApp = express();
 webhookApp.use(bodyParser.urlencoded({ extended: false }));
 webhookApp.use(bodyParser.json());
@@ -398,7 +327,6 @@ webhookApp.post("/server/receive_webhook", async (req, res, next) => {
     console.log("Webhook received:");
     console.dir(req.body, { colors: true, depth: null });
 
-    // TODO: Verify webhook.
     const product = req.body.webhook_type;
     const code = req.body.webhook_code;
     switch (product) {
@@ -420,18 +348,18 @@ webhookApp.post("/server/receive_webhook", async (req, res, next) => {
 
 function handleIncomeWebhook(code, requestBody) {
   switch (code) {
-    case "INCOME_VERIFICATION":
+    case "INCOME_VERIFICATION": {
       const verificationStatus = requestBody.verification_status;
       const webhookUserId = requestBody.user_id;
       if (verificationStatus === "VERIFICATION_STATUS_PROCESSING_COMPLETE") {
         console.log(
-          `Plaid has successfully completed payroll processing for the user with the webhook identifier of ${webhookUserId}. You should probably call /paystubs/get to refresh your data.`
+          `Plaid has successfully completed payroll processing for the user with the webhook identifier of ${webhookUserId}.`
         );
       } else if (
         verificationStatus === "VERIFICATION_STATUS_PROCESSING_FAILED"
       ) {
         console.log(
-          `Plaid had trouble processing documents for the user with the webhook identifier of ${webhookUserId}. You should ask them to try again.`
+          `Plaid had trouble processing documents for the user with the webhook identifier of ${webhookUserId}.`
         );
       } else if (
         verificationStatus === "VERIFICATION_STATUS_PENDING_APPROVAL"
@@ -441,6 +369,7 @@ function handleIncomeWebhook(code, requestBody) {
         );
       }
       break;
+    }
     default:
       console.log(`Can't handle webhook code ${code}`);
       break;
@@ -456,7 +385,7 @@ function handleItemWebhook(code, requestBody) {
       break;
     case "NEW_ACCOUNTS_AVAILABLE":
       console.log(
-        `There are new accounts available at this Financial Institution! (Id: ${requestBody.item_id}) We might want to ask the user to share them with us`
+        `There are new accounts available at this Financial Institution! (Id: ${requestBody.item_id})`
       );
       break;
     case "PENDING_EXPIRATION":
